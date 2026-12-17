@@ -19,6 +19,10 @@ pub(super) fn build_xdp_transmit_setup(
     mut xdp_config: XdpConfig,
     bind_addresses: &BindIpAddrs,
     exit: Arc<AtomicBool>,
+    node: &solana_gossip::node::Node,
+    xdp_receive_mode: super::xdp_receive::ReceiveMode,
+    xdp_chain_loading: bool,
+    xdp_queue_base: Option<u32>,
 ) -> Result<(XdpTransmitSetup, XdpNetworkConfigReport), String> {
     let device = if let Some(interface) = xdp_config.interface.as_ref() {
         NetworkDevice::new(interface)
@@ -35,8 +39,54 @@ pub(super) fn build_xdp_transmit_setup(
     xdp_config.interface = Some(xdp_interface.clone());
     let zero_copy = xdp_config.zero_copy;
     let src_ip = resolve_xdp_source_ip(bind_addresses.active(), &xdp_interface)?;
-    let transmitter_builder = TransmitterBuilder::new(xdp_config, exit)
-        .map_err(|err| format!("failed to create XDP transmitter on {xdp_interface}: {err}"))?;
+    let reported_mode = match xdp_receive_mode {
+        super::xdp_receive::ReceiveMode::Exclusive { .. } => {
+            solana_core::system_monitor_service::XdpReceiveState::Exclusive
+        }
+        super::xdp_receive::ReceiveMode::Chained { .. } => {
+            solana_core::system_monitor_service::XdpReceiveState::Chained
+        }
+        super::xdp_receive::ReceiveMode::Adopted(_) => {
+            solana_core::system_monitor_service::XdpReceiveState::Adopted
+        }
+        super::xdp_receive::ReceiveMode::Off { .. } | super::xdp_receive::ReceiveMode::Fatal(_) => {
+            solana_core::system_monitor_service::XdpReceiveState::Off
+        }
+    };
+    let mut accelerated = Vec::new();
+    let full_receive = xdp_receive_mode.is_full();
+    if full_receive {
+        let receive = super::xdp_receive::configure(
+            &xdp_interface,
+            node,
+            xdp_receive_mode,
+            zero_copy,
+            xdp_chain_loading,
+            xdp_config.queues.len(),
+            xdp_queue_base,
+            exit.clone(),
+        );
+        xdp_config.manage_program = false;
+        xdp_config.tx_layout = Some(receive.tx_layout);
+        accelerated = receive.accelerated;
+    } else {
+        super::xdp_receive::clear_leftover_steering(&xdp_interface, node);
+        xdp_config.tx_layout = super::xdp_receive::transmit_layout(
+            &xdp_interface,
+            xdp_queue_base,
+            xdp_config.queues.len(),
+        )?;
+    }
+    let transmitter_builder = if full_receive {
+        let routing = agave_xdp::Routing::start(&xdp_interface)
+            .map_err(|err| format!("failed to watch the routes of {xdp_interface}: {err}"))?;
+        let routing = solana_net_utils::xdp_quic::hold_routing(routing)
+            .map_err(|err| err.to_string())?;
+        TransmitterBuilder::with_routing(xdp_config, exit, routing)
+    } else {
+        TransmitterBuilder::new(xdp_config, exit)
+    }
+    .map_err(|err| format!("failed to create XDP transmitter on {xdp_interface}: {err}"))?;
     // Nothing can express per-component queue assignments yet, so every
     // component transmits over the whole queue set.
     let all_positions: Box<[usize]> = (0..transmitter_builder.sender_count()).collect();
@@ -55,6 +105,8 @@ pub(super) fn build_xdp_transmit_setup(
         XdpNetworkConfigReport {
             zero_copy,
             interface: xdp_interface,
+            receive: reported_mode,
+            accelerated,
         },
     ))
 }
@@ -132,6 +184,12 @@ mod xdp_tests {
             &BindIpAddrs::new(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))])
                 .expect("a single specified IPv4 bind address should be valid"),
             Arc::new(AtomicBool::new(false)),
+            &solana_gossip::node::Node::new_localhost(),
+            super::super::xdp_receive::ReceiveMode::Off {
+                missing: Vec::new(),
+            },
+            false,
+            None,
         );
         let error = result
             .err()
