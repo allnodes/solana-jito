@@ -17,6 +17,26 @@ pub(crate) mod test_port_allocator;
 pub mod token_bucket;
 #[cfg(feature = "dev-context-only-utils")]
 pub mod udp_relay;
+#[cfg(target_os = "linux")]
+pub mod xdp_quic;
+#[cfg(not(target_os = "linux"))]
+pub mod xdp_quic {
+    #[derive(Debug)]
+    pub enum QuicReceive {}
+
+    pub fn attach(_port: u16) -> Vec<QuicReceive> {
+        Vec::new()
+    }
+
+    pub(crate) fn into_socket(
+        receive: QuicReceive,
+        _socket: std::net::UdpSocket,
+        _src_ip: std::net::Ipv4Addr,
+        _xdp_sender: agave_xdp::transmitter::XdpSender,
+    ) -> std::io::Result<std::sync::Arc<dyn quinn::AsyncUdpSocket>> {
+        match receive {}
+    }
+}
 
 #[cfg(feature = "dev-context-only-utils")]
 pub mod tooling_for_tests;

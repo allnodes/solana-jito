@@ -273,6 +273,14 @@ impl Default for RpcBigtableConfig {
     }
 }
 
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct JsonRpcRequestProcessor {
     bank_forks: Arc<RwLock<BankForks>>,
@@ -356,10 +364,21 @@ impl JsonRpcRequestProcessor {
         let index_key = index_key.to_owned();
         let program_id = program_id.to_owned();
         let byte_limit_for_scans = self.config.scan_results_limit_bytes;
+        let bank_for_scan = Arc::downgrade(&bank);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(cancel.clone());
         let mut accounts = self
             .runtime
             .spawn_blocking(move || {
-                bank.get_filtered_indexed_accounts(
+                let bank = match bank_for_scan.upgrade() {
+                    Some(bank) if !cancel.load(Ordering::Relaxed) => bank,
+                    _ => {
+                        return Err(solana_accounts_db::accounts_scan::ScanError::Aborted(
+                            "The request was canceled before the scan began".to_string(),
+                        ));
+                    }
+                };
+                bank.get_filtered_indexed_accounts_with_abort(
                     &index_key,
                     |account| {
                         // The program-id account index checks for Account owner on inclusion.
@@ -373,6 +392,7 @@ impl JsonRpcRequestProcessor {
                                 .all(|filter_type| filter_allows(filter_type, account))
                     },
                     byte_limit_for_scans,
+                    Some(cancel),
                 )
             })
             .await
@@ -2705,14 +2725,20 @@ impl JsonRpcRequestProcessor {
     fn get_recent_prioritization_fees(
         &self,
         pubkeys: Vec<Pubkey>,
+        percentile: Option<solana_runtime::compute_unit_prices::PricePercentile>,
     ) -> Result<Vec<RpcPrioritizationFee>> {
         let Some(prioritization_fee_cache) = self.prioritization_fee_cache.as_deref() else {
             error!("The PrioritizationFeeCache should always be available for the full RPC API");
             return Err(Error::internal_error());
         };
 
-        Ok(prioritization_fee_cache
-            .get_prioritization_fees(&pubkeys)
+        let fees = match percentile {
+            Some(percentile) => {
+                prioritization_fee_cache.get_prioritization_fees_at_percentile(&pubkeys, percentile)
+            }
+            None => prioritization_fee_cache.get_prioritization_fees(&pubkeys),
+        };
+        Ok(fees
             .into_iter()
             .map(|(slot, prioritization_fee)| RpcPrioritizationFee {
                 slot,
@@ -2755,6 +2781,19 @@ pub fn verify_pubkey(input: &str) -> Result<Pubkey> {
     input
         .parse()
         .map_err(|e| Error::invalid_params(format!("Invalid param: {e:?}")))
+}
+
+fn verify_percentile(
+    basis_points: u16,
+) -> Result<solana_runtime::compute_unit_prices::PricePercentile> {
+    use solana_runtime::compute_unit_prices::PricePercentile;
+
+    PricePercentile::new(basis_points).ok_or_else(|| {
+        Error::invalid_params(format!(
+            "Percentile is too big; max value is {}",
+            PricePercentile::MAX
+        ))
+    })
 }
 
 fn verify_hash(input: &str) -> Result<Hash> {
@@ -4017,6 +4056,7 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             pubkey_strs: Option<Vec<String>>,
+            config: Option<RpcRecentPrioritizationFeesConfig>,
         ) -> Result<Vec<RpcPrioritizationFee>>;
     }
 
@@ -4710,6 +4750,7 @@ pub mod rpc_full {
             &self,
             meta: Self::Metadata,
             pubkey_strs: Option<Vec<String>>,
+            config: Option<RpcRecentPrioritizationFeesConfig>,
         ) -> Result<Vec<RpcPrioritizationFee>> {
             let pubkey_strs = pubkey_strs.unwrap_or_default();
             debug!(
@@ -4726,7 +4767,11 @@ pub mod rpc_full {
                 .into_iter()
                 .map(|pubkey_str| verify_pubkey(&pubkey_str))
                 .collect::<Result<Vec<_>>>()?;
-            meta.get_recent_prioritization_fees(pubkeys)
+            let percentile = config
+                .and_then(|config| config.percentile)
+                .map(verify_percentile)
+                .transpose()?;
+            meta.get_recent_prioritization_fees(pubkeys, percentile)
         }
     }
 }

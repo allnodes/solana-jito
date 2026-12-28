@@ -159,6 +159,8 @@ pub struct PrioritizationFee {
 
     // slot prioritization fee metrics
     metrics: PrioritizationFeeMetrics,
+
+    compute_unit_prices: crate::compute_unit_prices::ComputeUnitPrices,
 }
 
 impl Default for PrioritizationFee {
@@ -168,6 +170,7 @@ impl Default for PrioritizationFee {
             min_writable_account_fees: HashMap::new(),
             is_finalized: false,
             metrics: PrioritizationFeeMetrics::default(),
+            compute_unit_prices: crate::compute_unit_prices::ComputeUnitPrices::default(),
         }
     }
 }
@@ -185,6 +188,9 @@ impl PrioritizationFee {
                 if compute_unit_price < self.min_compute_unit_price {
                     self.min_compute_unit_price = compute_unit_price;
                 }
+
+                self.compute_unit_prices
+                    .push(compute_unit_price, &writable_accounts);
 
                 for write_account in writable_accounts {
                     self.min_writable_account_fees
@@ -221,6 +227,7 @@ impl PrioritizationFee {
             return Err(PrioritizationFeeError::BlockIsAlreadyFinalized);
         }
         self.prune_irrelevant_writable_accounts();
+        self.compute_unit_prices.sort();
         self.is_finalized = true;
         Ok(())
     }
@@ -239,6 +246,10 @@ impl PrioritizationFee {
 
     pub fn get_writable_accounts_count(&self) -> usize {
         self.min_writable_account_fees.len()
+    }
+
+    pub fn compute_unit_prices(&self) -> &crate::compute_unit_prices::ComputeUnitPrices {
+        &self.compute_unit_prices
     }
 
     pub fn is_finalized(&self) -> bool {

@@ -14,6 +14,7 @@ pub mod bank_forks_controller;
 pub mod bank_utils;
 pub mod block_component_processor;
 pub mod commitment;
+pub mod compute_unit_prices;
 pub mod dependency_tracker;
 pub mod epoch_stakes;
 pub mod genesis_utils;

@@ -454,6 +454,22 @@ impl PrioritizationFeeCache {
             })
             .collect()
     }
+
+    pub fn get_prioritization_fees_at_percentile(
+        &self,
+        account_keys: &[Pubkey],
+        percentile: crate::compute_unit_prices::PricePercentile,
+    ) -> Vec<(Slot, u64)> {
+        self.cache
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(slot, slot_prioritization_fee)| {
+                let prices = slot_prioritization_fee.compute_unit_prices();
+                (*slot, prices.percentile(percentile, account_keys))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

@@ -365,6 +365,12 @@ pub struct RpcVatActiveSetRankMapConfig {
     pub min_context_slot: Option<Slot>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcRecentPrioritizationFeesConfig {
+    pub percentile: Option<u16>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::RpcTransactionLogsFilter;

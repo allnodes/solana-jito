@@ -3,9 +3,8 @@
 use {
     agave_xdp::{
         ecn_codepoint::EcnCodepoint as XdpEcnCodepoint,
-        transmitter::{BytesTxPacket, TrySendError, XdpSender},
+        transmitter::{TrySendError, XdpSender},
     },
-    bytes::Bytes,
     quinn::{
         AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime, UdpPoller,
         udp::{EcnCodepoint as QuinnEcnCodepoint, RecvMeta, Transmit},
@@ -46,6 +45,7 @@ impl QuicSocket {
             socket,
             fallback_src_ip,
             xdp_sender,
+            xsk: None,
         })
     }
 
@@ -73,9 +73,15 @@ impl QuicSocket {
                 socket,
                 fallback_src_ip,
                 xdp_sender,
+                xsk,
             }) => {
-                let socket = Arc::new(QuicXdpTxSocket::new(socket, fallback_src_ip, xdp_sender)?)
-                    as Arc<dyn AsyncUdpSocket>;
+                let socket = match xsk {
+                    Some(xsk) => {
+                        crate::xdp_quic::into_socket(*xsk, socket, fallback_src_ip, xdp_sender)?
+                    }
+                    None => Arc::new(QuicXdpTxSocket::new(socket, fallback_src_ip, xdp_sender)?)
+                        as Arc<dyn AsyncUdpSocket>,
+                };
                 Endpoint::new_with_abstract_socket(
                     EndpointConfig::default(),
                     config,
@@ -118,6 +124,7 @@ pub struct QuicXdpSocketParts {
     pub socket: std::net::UdpSocket,
     pub fallback_src_ip: Ipv4Addr,
     pub xdp_sender: XdpSender,
+    pub xsk: Option<Box<crate::xdp_quic::QuicReceive>>,
 }
 
 impl Debug for QuicXdpSocketParts {
@@ -236,10 +243,9 @@ impl AsyncUdpSocket for QuicXdpTxSocket {
             t.segment_size
         );
 
-        let payload = Bytes::copy_from_slice(t.contents);
         match self
             .xdp_sender
-            .try_send(src_ip, t.destination, t.ecn, payload)
+            .try_send(src_ip, t.destination, t.ecn, t.contents)
         {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
@@ -296,8 +302,8 @@ impl QuicXdpSender {
         src_ip: Option<Ipv4Addr>,
         destination: SocketAddr,
         ecn: Option<QuinnEcnCodepoint>,
-        payload: Bytes,
-    ) -> Result<(), TrySendError<BytesTxPacket>> {
+        payload: &[u8],
+    ) -> Result<(), TrySendError<()>> {
         // Keep packets for the same remote IP on the same XDP TX queue when there is more than
         // one queue. Avoid hashing entirely for the common single-sender case.
         let sender_key = if self.xdp_sender.len() == 1 {
@@ -312,9 +318,8 @@ impl QuicXdpSender {
         let src_addr = SocketAddrV4::new(src_ip, self.src_addr.port());
         let ecn = ecn.map(quinn_ecn_to_xdp);
 
-        let mut packet = BytesTxPacket::new(src_addr, destination, ecn, payload);
-        packet.set_allow_mtu_overflow(true);
-        self.xdp_sender.try_send(sender_key, packet)
+        self.xdp_sender
+            .try_send_payload(sender_key, src_addr, destination, ecn, payload)
     }
 }
 
@@ -364,3 +369,4 @@ fn destination_ip_key(destination: &SocketAddr) -> u32 {
         SocketAddr::V6(_) => unreachable!("IPv6 destinations are rejected before AF_XDP send"),
     }
 }
+
